@@ -6,6 +6,7 @@ from django.core.mail import EmailMessage
 from django.db.models import Case, CharField, F, Value, When
 from django.http import QueryDict
 from django.shortcuts import get_object_or_404
+from django.utils import timezone as django_timezone
 from django.utils.decorators import method_decorator
 from rest_framework import status
 from rest_framework.pagination import PageNumberPagination
@@ -80,18 +81,21 @@ class ClockInAPIView(APIView):
             except:
                 pass
             employee, work_info = employee_exists(request)
-            datetime_now = datetime.now()
+            datetime_now = django_timezone.now()
             if request.__dict__.get("datetime"):
                 datetime_now = request.datetime
+                if django_timezone.is_naive(datetime_now):
+                    datetime_now = django_timezone.make_aware(datetime_now)
+            local_datetime_now = django_timezone.localtime(datetime_now)
             if employee and work_info is not None:
                 shift = work_info.shift_id
-                date_today = date.today()
+                date_today = local_datetime_now.date()
                 if request.__dict__.get("date"):
                     date_today = request.date
                 attendance_date = date_today
                 day = date_today.strftime("%A").lower()
                 day = EmployeeShiftDay.objects.get(day=day)
-                now = datetime.now().strftime("%H:%M")
+                now = local_datetime_now.strftime("%H:%M")
                 if request.__dict__.get("time"):
                     now = request.time.strftime("%H:%M")
                 now_sec = strtime_seconds(now)
@@ -160,9 +164,10 @@ class ClockOutAPIView(APIView):
         except:
             pass
         if request.user.employee_get.check_online():
-            current_date = date.today()
-            current_time = datetime.now().time()
-            current_datetime = datetime.now()
+            current_datetime = django_timezone.now()
+            local_datetime = django_timezone.localtime(current_datetime)
+            current_date = local_datetime.date()
+            current_time = local_datetime.time()
 
             try:
                 clock_out(

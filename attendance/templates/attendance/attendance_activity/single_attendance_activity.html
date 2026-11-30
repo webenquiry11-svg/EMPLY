@@ -94,7 +94,7 @@
             <div class="oh-timeoff-modal__stats-container mt-3 mb-3">
                 <div class="oh-timeoff-modal__stat">
                     <span class="oh-timeoff-modal__stat-title">{% trans "Check In" %}</span>
-                    <span class="oh-timeoff-modal__stat-count timeformat_changer">{{ activity.clock_in }}</span>
+                    <span class="oh-timeoff-modal__stat-count timeformat_changer">{{ activity.local_clock_in }}</span>
                 </div>
                 <div class="oh-timeoff-modal__stat">
                     <span class="oh-timeoff-modal__stat-title">{% trans "Check In Date" %}</span>
@@ -105,7 +105,7 @@
             <div class="oh-timeoff-modal__stats-container mt-3 mb-3">
                 <div class="oh-timeoff-modal__stat">
                     <span class="oh-timeoff-modal__stat-title">{% trans "Check Out" %}</span>
-                    <span class="oh-timeoff-modal__stat-count timeformat_changer">{{ activity.clock_out }}</span>
+                    <span class="oh-timeoff-modal__stat-count timeformat_changer">{{ activity.local_clock_out }}</span>
                 </div>
                 <div class="oh-timeoff-modal__stat">
                     <span class="oh-timeoff-modal__stat-title">{% trans "Check Out Date" %}</span>
@@ -123,6 +123,73 @@
                     <span class="oh-timeoff-modal__stat-count">{{ attendance.work_type_id }}</span>
                 </div>
             </div>
+            {% if activity.check_in_photo or activity.check_out_photo or location_samples %}
+                <section class="oh-timeoff-modal__stats-container mt-3 mb-3" aria-label="{% trans 'Attendance proof and location' %}">
+                    <div class="oh-timeoff-modal__stat">
+                        <span class="oh-timeoff-modal__stat-title">{% trans "Check-in photo" %}</span>
+                        {% if activity.check_in_photo %}
+                            <img
+                                src="{% url 'attendance-activity-photo' activity.id 'check-in' %}"
+                                alt="{% trans 'Check-in attendance photo' %}"
+                                loading="lazy"
+                                style="display:block;max-width:220px;max-height:180px;border-radius:8px;object-fit:cover"
+                            >
+                            <span class="oh-timeoff-modal__stat-count">
+                                {% if activity.check_in_location_name %}
+                                    {{ activity.check_in_location_name }}<br>
+                                {% else %}
+                                    {% trans "Place name unavailable at capture" %}<br>
+                                {% endif %}
+                                {{ activity.check_in_latitude }}, {{ activity.check_in_longitude }}
+                                ({% trans "accuracy" %}: {{ activity.check_in_accuracy }} m)
+                            </span>
+                            <small>© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a></small>
+                        {% else %}
+                            <span class="oh-timeoff-modal__stat-count">-</span>
+                        {% endif %}
+                    </div>
+                    <div class="oh-timeoff-modal__stat">
+                        <span class="oh-timeoff-modal__stat-title">{% trans "Check-out photo" %}</span>
+                        {% if activity.check_out_photo %}
+                            <img
+                                src="{% url 'attendance-activity-photo' activity.id 'check-out' %}"
+                                alt="{% trans 'Check-out attendance photo' %}"
+                                loading="lazy"
+                                style="display:block;max-width:220px;max-height:180px;border-radius:8px;object-fit:cover"
+                            >
+                            <span class="oh-timeoff-modal__stat-count">
+                                {% if activity.check_out_location_name %}
+                                    {{ activity.check_out_location_name }}<br>
+                                {% else %}
+                                    {% trans "Place name unavailable at capture" %}<br>
+                                {% endif %}
+                                {{ activity.check_out_latitude }}, {{ activity.check_out_longitude }}
+                                ({% trans "accuracy" %}: {{ activity.check_out_accuracy }} m)
+                            </span>
+                            <small>© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a></small>
+                        {% else %}
+                            <span class="oh-timeoff-modal__stat-count">-</span>
+                        {% endif %}
+                    </div>
+                    {% if location_samples %}
+                        <div class="oh-timeoff-modal__stat" style="grid-column:1/-1">
+                            <span class="oh-timeoff-modal__stat-title">{% trans "Location route samples" %}</span>
+                            <ol style="max-height:180px;overflow:auto;padding-left:22px">
+                                {% for sample in location_samples %}
+                                    <li class="oh-timeoff-modal__stat-count">
+                                        {{ sample.recorded_at|date:"DATETIME_FORMAT" }} —
+                                        {{ sample.latitude }}, {{ sample.longitude }}
+                                        ({% trans "accuracy" %}: {{ sample.accuracy }} m)
+                                    </li>
+                                {% endfor %}
+                            </ol>
+                        </div>
+                    {% endif %}
+                    <span class="oh-timeoff-modal__stat-count" style="grid-column:1/-1">
+                        © OpenStreetMap contributors
+                    </span>
+                </section>
+            {% endif %}
             {% if perms.attendance.delete_attendanceactivity %}
                 <div class="oh-modal__button-container attendance-activity-delete text-center w-100">
                     <div class="oh-btn-group">

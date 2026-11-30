@@ -8,6 +8,7 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: "postgres://postgres:postgres@db:5432/horilla"
+      ATTENDANCE_REVERSE_GEOCODER_URL: "http://nominatim:8080/reverse"
     command: sh ./entrypoint.sh
     volumes:
       - ./horilla:/app/horilla
@@ -15,6 +16,30 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  nominatim:
+    image: mediagis/nominatim:5.3
+    profiles:
+      - geocoding
+    environment:
+      PBF_URL: ${NOMINATIM_PBF_URL:-https://download.geofabrik.de/asia/india/northern-zone/northern-zone-261124.osm.pbf}
+      REPLICATION_URL: https://download.geofabrik.de/asia/india/northern-zone/updates/
+      NOMINATIM_SUPPLEMENTAL_PBF_URL: ${NOMINATIM_SUPPLEMENTAL_PBF_URL:-https://download.geofabrik.de/asia/india/central-zone/central-zone-261126.osm.pbf}
+      NOMINATIM_SUPPLEMENTAL_PBF_MD5: ${NOMINATIM_SUPPLEMENTAL_PBF_MD5:-07bbaeeafa82f47042d8be2ad683e28a}
+      IMPORT_STYLE: address
+      REVERSE_ONLY: "true"
+      THREADS: "1"
+      NOMINATIM_OSM2PGSQL_CACHE: "128"
+    ports:
+      - "127.0.0.1:8081:8080"
+    restart: unless-stopped
+    shm_size: 2gb
+    command: ["/bin/bash", "/app/nominatim-start.sh"]
+    volumes:
+      - ./docker/nominatim-start.sh:/app/nominatim-start.sh:ro
+      - ./docker/nominatim-add-region.sh:/app/nominatim-add-region.sh:ro
+      - nominatim-data:/var/lib/postgresql/16/main
+      - nominatim-import-data:/nominatim-import-data
 
   db:
     image: postgres:16-bullseye
@@ -37,3 +62,5 @@ services:
 
 volumes:
   horilla-data:
+  nominatim-data:
+  nominatim-import-data:

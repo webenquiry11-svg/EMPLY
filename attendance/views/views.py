@@ -12,6 +12,7 @@ provide the main entry points for interacting with the application's functionali
 """
 
 import logging
+import mimetypes
 import uuid
 
 from horilla.horilla_settings import DYNAMIC_URL_PATTERNS, HORILLA_DATE_FORMATS
@@ -36,7 +37,7 @@ from django.core.validators import validate_ipv46_address
 from django.db import close_old_connections, transaction
 from django.db.models import ProtectedError, Q
 from django.forms import ValidationError
-from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
+from django.http import FileResponse, HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import render_to_string
 from django.urls import reverse
@@ -1484,7 +1485,13 @@ def activity_single_view(request, obj_id):
     request_copy = request.GET.copy()
     request_copy.pop("instances_ids", None)
     previous_data = request_copy.urlencode()
-    activity = AttendanceActivity.objects.filter(id=obj_id).first()
+    activity = get_object_or_404(
+        filtersubordinates(
+            request,
+            AttendanceActivity.objects.filter(id=obj_id),
+            "attendance.view_attendanceactivity",
+        )
+    )
 
     instance_ids_json = request.GET["instances_ids"]
     instance_ids = json.loads(instance_ids_json) if instance_ids_json else []
@@ -1495,10 +1502,14 @@ def activity_single_view(request, obj_id):
         "previous_instance": previous_instance,
         "next_instance": next_instance,
         "instance_ids_json": instance_ids_json,
+        "location_samples": (
+            activity.location_samples.all() if activity else []
+        ),
     }
     if activity:
         attendance = Attendance.objects.filter(
-            attendance_date=activity.attendance_date
+            employee_id=activity.employee_id,
+            attendance_date=activity.attendance_date,
         ).first()
         context["attendance"] = attendance
 
@@ -1507,6 +1518,31 @@ def activity_single_view(request, obj_id):
         "attendance/attendance_activity/single_attendance_activity.html",
         context=context,
     )
+
+
+@login_required
+def attendance_activity_photo(request, obj_id, action):
+    activity = get_object_or_404(
+        filtersubordinates(
+            request,
+            AttendanceActivity.objects.filter(id=obj_id),
+            "attendance.view_attendanceactivity",
+        )
+    )
+    photo = {
+        "check-in": activity.check_in_photo,
+        "check-out": activity.check_out_photo,
+    }.get(action)
+    if not photo or not photo.name:
+        return HttpResponse(status=404)
+
+    response = FileResponse(
+        photo.open("rb"),
+        content_type=mimetypes.guess_type(photo.name)[0] or "application/octet-stream",
+    )
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @login_required

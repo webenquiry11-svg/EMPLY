@@ -5,16 +5,36 @@ This module is used register endpoints to the check-in check-out functionalities
 """
 
 import ipaddress
+import json
 import logging
+import math
+from decimal import Decimal, InvalidOperation
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import (
+    HTTPRedirectHandler,
+    Request as URLRequest,
+    build_opener,
+)
 
 logger = logging.getLogger(__name__)
 from datetime import date, datetime, timedelta
 
+from django.conf import settings
+from django.contrib.auth.decorators import login_required as django_login_required
 from django.contrib import messages
+from django.core import signing
+from django.core.signing import BadSignature, SignatureExpired
+from django.http import HttpResponseForbidden, JsonResponse
 from django.db.models import Q
 from django.http import HttpResponse
+from django.shortcuts import get_object_or_404
+from django.urls import reverse
 from django.utils import timezone
+from django.utils.html import format_html
 from django.utils.translation import gettext_lazy as _
+from django.views.decorators.http import require_POST
+from PIL import Image, UnidentifiedImageError
 
 from attendance.methods.utils import (
     activity_datetime,
@@ -29,6 +49,7 @@ from attendance.models import (
     AttendanceActivity,
     AttendanceGeneralSetting,
     AttendanceLateComeEarlyOut,
+    AttendanceLocationSample,
     GraceTime,
 )
 from attendance.views.views import attendance_validate
@@ -40,6 +61,315 @@ from base.models import AttendanceAllowedIP, Company, EmployeeShiftDay
 from horilla.decorators import hx_request_required, login_required
 from horilla.horilla_middlewares import _thread_locals
 from horilla.http import HorillaRedirect
+
+MAX_ATTENDANCE_PHOTO_SIZE = 5 * 1024 * 1024
+MAX_LOCATION_ACCURACY_METERS = Decimal("1000")
+
+
+class _RejectGeocoderRedirects(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
+
+
+def _parse_attendance_location(data):
+    try:
+        latitude = Decimal(str(data.get("latitude", "")))
+        longitude = Decimal(str(data.get("longitude", "")))
+        accuracy = Decimal(str(data.get("accuracy", "")))
+    except (InvalidOperation, TypeError, ValueError):
+        return None, _("A valid location is required.")
+
+    if (
+        not latitude.is_finite()
+        or not longitude.is_finite()
+        or not accuracy.is_finite()
+        or not Decimal("-90") <= latitude <= Decimal("90")
+        or not Decimal("-180") <= longitude <= Decimal("180")
+        or accuracy < 0
+        or accuracy > MAX_LOCATION_ACCURACY_METERS
+    ):
+        return None, _("The location is invalid or too imprecise. Please try again.")
+    return {
+        "latitude": latitude,
+        "longitude": longitude,
+        "accuracy": accuracy,
+    }, None
+
+
+def _reverse_geocode_location(location):
+    reverse_url = getattr(settings, "ATTENDANCE_REVERSE_GEOCODER_URL", "")
+    if not reverse_url:
+        return None, _("The local location-name service is not configured.")
+
+    try:
+        parsed_url = urlsplit(reverse_url)
+    except ValueError:
+        return None, _("The local location-name service is configured incorrectly.")
+    if parsed_url.scheme not in {"http", "https"} or parsed_url.hostname not in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "nominatim",
+    }:
+        logger.error("Attendance geocoder URL must point to a local Nominatim service.")
+        return None, _("The local location-name service is configured incorrectly.")
+
+    query = urlencode(
+        {
+            "format": "jsonv2",
+            "lat": str(location["latitude"]),
+            "lon": str(location["longitude"]),
+            "zoom": "18",
+            "addressdetails": "1",
+        }
+    )
+    request = URLRequest(
+        f"{reverse_url}?{query}",
+        headers={"Accept": "application/json", "User-Agent": "EMPLY attendance"},
+    )
+    try:
+        opener = build_opener(_RejectGeocoderRedirects)
+        with opener.open(request, timeout=8) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        logger.warning(
+            "Local attendance reverse geocoder returned HTTP %s.",
+            error.code,
+        )
+        return None, _("Could not find a place name for this location. Please try again.")
+    except (
+        URLError,
+        TimeoutError,
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ) as error:
+        logger.warning(
+            "Local attendance reverse geocoder request failed (%s): %s",
+            type(error).__name__,
+            error,
+        )
+        return None, _("Could not find a place name for this location. Please try again.")
+
+    if not isinstance(result, dict):
+        return None, _("Could not find a place name for this location. Please try again.")
+    if result.get("type") == "country" and result.get(
+        "category", result.get("class")
+    ) == "place":
+        return None, _("No mapped place name was found here. Please retry from a nearby open location.")
+    location_name = result.get("display_name")
+    if not isinstance(location_name, str) or not location_name.strip():
+        return None, _("No mapped place name was found here. Please retry from a nearby open location.")
+    return location_name.strip()[:500], None
+
+
+def _attendance_capture_proof(request):
+    photo = request.FILES.get("attendance_photo")
+    if photo is None:
+        return None, _("A photo is required to record attendance.")
+    if photo.size <= 0 or photo.size > MAX_ATTENDANCE_PHOTO_SIZE:
+        return None, _("The photo must be smaller than 5 MB.")
+    try:
+        image = Image.open(photo)
+        if image.format not in {"JPEG", "PNG", "WEBP"}:
+            return None, _("Please upload a JPEG, PNG, or WebP photo.")
+        if image.width > 6000 or image.height > 6000:
+            return None, _("The photo dimensions are too large.")
+        image.verify()
+        photo.seek(0)
+    except (
+        Image.DecompressionBombError,
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+    ):
+        return None, _("The uploaded file is not a valid image.")
+
+    location, error = _parse_attendance_location(request.POST)
+    if error:
+        return None, error
+    try:
+        location_proof = signing.loads(
+            request.POST.get("location_proof", ""),
+            salt="attendance.location-name",
+            max_age=300,
+        )
+    except (BadSignature, SignatureExpired):
+        return None, _("Please capture and verify your location again.")
+
+    employee = getattr(request.user, "employee_get", None)
+    if (
+        not isinstance(location_proof, dict)
+        or employee is None
+        or location_proof.get("employee_id") != employee.pk
+        or location_proof.get("latitude") != str(location["latitude"])
+        or location_proof.get("longitude") != str(location["longitude"])
+        or location_proof.get("accuracy") != str(location["accuracy"])
+        or not isinstance(location_proof.get("location_name"), str)
+    ):
+        return None, _("Please capture and verify your location again.")
+    return {
+        "photo": photo,
+        **location,
+        "location_name": location_proof["location_name"].strip()[:500],
+    }, None
+
+
+def _distance_between_coordinates(latitude_a, longitude_a, latitude_b, longitude_b):
+    earth_radius_meters = 6_371_000
+    lat_a, lat_b = math.radians(float(latitude_a)), math.radians(float(latitude_b))
+    delta_lat = lat_b - lat_a
+    delta_lon = math.radians(float(longitude_b) - float(longitude_a))
+    haversine = (
+        math.sin(delta_lat / 2) ** 2
+        + math.cos(lat_a) * math.cos(lat_b) * math.sin(delta_lon / 2) ** 2
+    )
+    return earth_radius_meters * 2 * math.asin(min(1, math.sqrt(haversine)))
+
+
+def _local_attendance_datetime(value):
+    if timezone.is_naive(value):
+        value = timezone.make_aware(value)
+    return timezone.localtime(value)
+
+
+def _save_location_sample(activity, location, *, force=False):
+    latest = activity.location_samples.order_by("-recorded_at", "-id").first()
+    now = timezone.now()
+    if latest and not force:
+        elapsed = (now - latest.recorded_at).total_seconds()
+        distance = _distance_between_coordinates(
+            latest.latitude,
+            latest.longitude,
+            location["latitude"],
+            location["longitude"],
+        )
+        if elapsed < 30 and distance < 100:
+            return False
+    AttendanceLocationSample.objects.create(
+        attendance_activity=activity,
+        latitude=location["latitude"],
+        longitude=location["longitude"],
+        accuracy=location["accuracy"],
+        recorded_at=now,
+    )
+    return True
+
+
+def _portal_attendance_button(action, activity_id=None, *, include_timer=False):
+    is_check_out = action == "check-out"
+    label = _("Check-Out") if is_check_out else _("Check-In")
+    button_class = (
+        "oh-btn oh-btn--warning-outline mr-2 employee-attendance-action "
+        "employee-attendance-action--clocked-in"
+        if is_check_out
+        else "oh-btn oh-btn--success-outline mr-2 employee-attendance-action"
+    )
+    icon = "exit-outline" if is_check_out else "time-outline"
+    attributes = format_html(
+        'data-attendance-capture="{}" data-attendance-url="{}" '
+        'data-location-sample-url="{}" data-activity-id="{}"',
+        action,
+        reverse("clock-out" if is_check_out else "clock-in"),
+        (
+            reverse("attendance-location-sample", args=[activity_id])
+            if activity_id
+            else ""
+        ),
+        activity_id or "",
+    )
+    timer = (
+        format_html(
+            '<span class="time-runner" role="timer" aria-label="{}"></span>',
+            _("Time since check-in"),
+        )
+        if include_timer
+        else ""
+    )
+    return format_html(
+        '<button class="{}" {} aria-label="{}">'
+        '<ion-icon class="oh-navbar__clock-icon" name="{}" aria-hidden="true"></ion-icon>'
+        '<span class="hr-Check-In-out-text">{}</span>{}</button>',
+        button_class,
+        attributes,
+        label,
+        icon,
+        label,
+        timer,
+    )
+
+
+def attendance_location_sample(request, activity_id):
+    """Save a throttled route point for the authenticated employee's open portal session."""
+    employee = getattr(request.user, "employee_get", None)
+    if employee is None or employee.attendance_source != "emply_portal":
+        return HttpResponseForbidden(_("Location tracking is unavailable."))
+    activity = get_object_or_404(
+        AttendanceActivity.objects.select_related("employee_id"),
+        pk=activity_id,
+        employee_id=employee,
+        clock_out__isnull=True,
+    )
+    try:
+        payload = json.loads(request.body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse({"error": _("Invalid location data.")}, status=400)
+    if not isinstance(payload, dict):
+        return JsonResponse({"error": _("Invalid location data.")}, status=400)
+    location, error = _parse_attendance_location(payload)
+    if error:
+        return JsonResponse({"error": str(error)}, status=400)
+    stored = _save_location_sample(activity, location)
+    return JsonResponse({"stored": stored})
+
+
+attendance_location_sample = django_login_required(
+    require_POST(attendance_location_sample)
+)
+
+
+def attendance_location_name(request):
+    """Resolve coordinates using the configured self-hosted Nominatim service."""
+    employee = getattr(request.user, "employee_get", None)
+    if employee is None or employee.attendance_source != "emply_portal":
+        return HttpResponseForbidden(_("Location lookup is unavailable."))
+    try:
+        payload = json.loads(request.body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse({"error": _("Invalid location data.")}, status=400)
+    if not isinstance(payload, dict):
+        return JsonResponse({"error": _("Invalid location data.")}, status=400)
+    location, error = _parse_attendance_location(payload)
+    if error:
+        return JsonResponse({"error": str(error)}, status=400)
+    location_name, error = _reverse_geocode_location(location)
+    if error:
+        logger.warning(
+            "Attendance coordinates accepted without a mapped place name: %s",
+            error,
+        )
+        location_name = ""
+    location_proof = signing.dumps(
+        {
+            "employee_id": employee.pk,
+            "latitude": str(location["latitude"]),
+            "longitude": str(location["longitude"]),
+            "accuracy": str(location["accuracy"]),
+            "location_name": location_name,
+        },
+        salt="attendance.location-name",
+    )
+    return JsonResponse(
+        {
+            "location_name": location_name or "",
+            "location_proof": location_proof,
+        }
+    )
+
+
+attendance_location_name = django_login_required(
+    require_POST(attendance_location_name)
+)
 
 
 def clock_in_attendance_and_activity(
@@ -69,6 +399,9 @@ def clock_in_attendance_and_activity(
         end_time        : end time in shift schedule
     """
 
+    in_datetime = _local_attendance_datetime(in_datetime)
+    clock_in_time = in_datetime.time()
+
     # attendance activity create
     activity = AttendanceActivity.objects.filter(
         employee_id=employee,
@@ -79,8 +412,9 @@ def clock_in_attendance_and_activity(
     ).first()
 
     if activity and not activity.clock_out:
-        activity.clock_out = in_datetime
+        activity.clock_out = clock_in_time
         activity.clock_out_date = date_today
+        activity.out_datetime = in_datetime
         activity.save()
 
     new_activity = AttendanceActivity.objects.create(
@@ -88,7 +422,7 @@ def clock_in_attendance_and_activity(
         attendance_date=attendance_date,
         clock_in_date=date_today,
         shift_day=day,
-        clock_in=in_datetime,
+        clock_in=clock_in_time,
         in_datetime=in_datetime,
     )
     # create attendance if not exist
@@ -98,7 +432,7 @@ def clock_in_attendance_and_activity(
             'shift_id': shift,
             'work_type_id': employee.employee_work_info.work_type_id,
             'attendance_day': day,
-            'attendance_clock_in': in_datetime.time(),
+            'attendance_clock_in': clock_in_time,
             'attendance_clock_in_date': date_today,
             'minimum_hour': minimum_hour,
             'attendance_source': attendance_source,
@@ -123,6 +457,8 @@ def clock_in(request):
     """
     This method is used to mark the attendance once per a day and multiple attendance activities.
     """
+    is_biometric_request = bool(request.__dict__.get("datetime"))
+
     # check wether check in/check out feature is enabled
     selected_company = request.session.get("selected_company")
     if selected_company == "all":
@@ -172,14 +508,20 @@ def clock_in(request):
         datetime_now = timezone.now()
         if request.__dict__.get("datetime"):
             datetime_now = request.datetime
-            if timezone.is_naive(datetime_now):
-                datetime_now = timezone.make_aware(datetime_now)
+        datetime_now = _local_attendance_datetime(datetime_now)
         if employee and work_info is not None:
-            is_biometric_request = bool(request.__dict__.get("datetime"))
-            expected_source = (
-                "biometric_machine" if is_biometric_request else "emply_portal"
+            requires_capture = (
+                not is_biometric_request
+                and employee.attendance_source == "emply_portal"
             )
-            if employee.attendance_source != expected_source:
+            if requires_capture and request.method != "POST":
+                return HttpResponse(
+                    _("Please capture a photo and location to check in."), status=405
+                )
+            if (
+                is_biometric_request
+                and employee.attendance_source != "biometric_machine"
+            ):
                 messages.error(
                     request,
                     _(
@@ -187,14 +529,19 @@ def clock_in(request):
                     ),
                 )
                 return HorillaRedirect(request)
+            capture_proof = None
+            if requires_capture:
+                capture_proof, error = _attendance_capture_proof(request)
+                if error:
+                    return HttpResponse(str(error), status=400)
             shift = work_info.shift_id
-            date_today = date.today()
+            date_today = datetime_now.date()
             if request.__dict__.get("date"):
                 date_today = request.date
             attendance_date = date_today
             day = date_today.strftime("%A").lower()
             day = EmployeeShiftDay.objects.get(day=day)
-            now = datetime.now().strftime("%H:%M")
+            now = datetime_now.strftime("%H:%M")
             if request.__dict__.get("time"):
                 now = request.time.strftime("%H:%M")
             now_sec = strtime_seconds(now)
@@ -237,6 +584,25 @@ def clock_in(request):
                 in_datetime=datetime_now,
                 attendance_source=attendance_source,
             )
+            attendance_activity = employee.get_open_attendance_activity()
+            if capture_proof and attendance_activity:
+                attendance_activity.check_in_photo = capture_proof["photo"]
+                attendance_activity.check_in_latitude = capture_proof["latitude"]
+                attendance_activity.check_in_longitude = capture_proof["longitude"]
+                attendance_activity.check_in_accuracy = capture_proof["accuracy"]
+                attendance_activity.check_in_location_name = capture_proof[
+                    "location_name"
+                ]
+                attendance_activity.save(
+                    update_fields=[
+                        "check_in_photo",
+                        "check_in_latitude",
+                        "check_in_longitude",
+                        "check_in_accuracy",
+                        "check_in_location_name",
+                    ]
+                )
+                _save_location_sample(attendance_activity, capture_proof, force=True)
             script = ""
             time_runner_enabled = timerunner_enabled(request)["enabled_timerunner"]
             if time_runner_enabled:
@@ -251,30 +617,37 @@ def clock_in(request):
                     at_work_seconds_forecasted=employee.get_current_attendance_session_seconds()
                 )
 
-            return HttpResponse(
-                """
-                <button class="oh-btn oh-btn--warning-outline mr-2 employee-attendance-action employee-attendance-action--clocked-in"
-                    hx-get="/attendance/clock-out"
-                    hx-target="#attendance-activity-container"
-                    hx-swap="innerHTML"
-                    aria-label="{check_out}">
-                    <ion-icon class="oh-navbar__clock-icon" name="exit-outline" aria-hidden="true"></ion-icon>
-                    <span class="hr-Check-In-out-text">{check_out}</span>
-                    {time_runner}
-                </button>
-                {script}
-                """.format(
-                    check_out=_("Check-Out"),
-                    time_runner=(
-                        '<span class="time-runner" role="timer" aria-label="{}"></span>'.format(
-                            _("Time since check-in")
+            if (
+                not is_biometric_request
+                and employee.attendance_source == "emply_portal"
+                and attendance_activity
+            ):
+                button = _portal_attendance_button(
+                    "check-out",
+                    attendance_activity.pk,
+                    include_timer=time_runner_enabled,
+                )
+            else:
+                button = format_html(
+                    '<button class="oh-btn oh-btn--warning-outline mr-2 '
+                    'employee-attendance-action employee-attendance-action--clocked-in" '
+                    'hx-get="/attendance/clock-out" hx-target="#attendance-activity-container" '
+                    'hx-swap="innerHTML" aria-label="{}">'
+                    '<ion-icon class="oh-navbar__clock-icon" name="exit-outline" '
+                    'aria-hidden="true"></ion-icon><span class="hr-Check-In-out-text">{}</span>'
+                    '{}</button>',
+                    _("Check-Out"),
+                    _("Check-Out"),
+                    (
+                        format_html(
+                            '<span class="time-runner" role="timer" aria-label="{}"></span>',
+                            _("Time since check-in"),
                         )
                         if time_runner_enabled
                         else ""
                     ),
-                    script=script,
                 )
-            )
+            return HttpResponse(str(button) + script)
         return HttpResponse(
             _(
                 "You Don't have work information filled or your employee detail neither entered "
@@ -294,6 +667,14 @@ def clock_out_attendance_and_activity(employee, date_today, now, out_datetime=No
         now         : now
     """
 
+    if out_datetime is not None:
+        out_datetime = _local_attendance_datetime(out_datetime)
+        date_today = out_datetime.date()
+        now = out_datetime.strftime("%H:%M")
+        clock_out_time = out_datetime.time()
+    else:
+        clock_out_time = datetime.strptime(now, "%H:%M").time()
+
     attendance_activities = AttendanceActivity.objects.filter(
         employee_id=employee,
     ).order_by("attendance_date", "id")
@@ -303,7 +684,7 @@ def clock_out_attendance_and_activity(employee, date_today, now, out_datetime=No
         attendance_activity = attendance_activities.filter(
             clock_out__isnull=True
         ).last()
-        attendance_activity.clock_out = out_datetime
+        attendance_activity.clock_out = clock_out_time
         attendance_activity.clock_out_date = date_today
         attendance_activity.out_datetime = out_datetime
         attendance_activity.save()
@@ -472,6 +853,8 @@ def clock_out(request):
     """
     This method is used to set the out date and time for attendance and attendance activity
     """
+    is_biometric_request = bool(request.__dict__.get("datetime"))
+
     # check wether check in/check out feature is enabled
     selected_company = request.session.get("selected_company")
     if selected_company == "all":
@@ -491,11 +874,10 @@ def clock_out(request):
         datetime_now = timezone.now()
         if request.__dict__.get("datetime"):
             datetime_now = request.datetime
-            if timezone.is_naive(datetime_now):
-                datetime_now = timezone.make_aware(datetime_now)
+        datetime_now = _local_attendance_datetime(datetime_now)
         employee, work_info = employee_exists(request)
         shift = work_info.shift_id
-        date_today = date.today()
+        date_today = datetime_now.date()
         if request.__dict__.get("date"):
             date_today = request.date
         day = date_today.strftime("%A").lower()
@@ -511,11 +893,18 @@ def clock_out(request):
                 attendance.attendance_day = EmployeeShiftDay.objects.get(day=day_name)
                 attendance.save(update_fields=["attendance_day"])
             day = attendance.attendance_day
-        is_biometric_request = bool(request.__dict__.get("datetime"))
-        expected_source = (
-            "biometric_machine" if is_biometric_request else "emply_portal"
+        requires_capture = (
+            not is_biometric_request
+            and employee.attendance_source == "emply_portal"
         )
-        if employee.attendance_source != expected_source:
+        if requires_capture and request.method != "POST":
+            return HttpResponse(
+                _("Please capture a photo and location to check out."), status=405
+            )
+        if (
+            is_biometric_request
+            and employee.attendance_source != "biometric_machine"
+        ):
             messages.error(
                 request,
                 _(
@@ -523,7 +912,26 @@ def clock_out(request):
                 ),
             )
             return HorillaRedirect(request)
-        now = datetime.now().strftime("%H:%M")
+        capture_proof = None
+        active_activity = None
+        if requires_capture:
+            capture_proof, error = _attendance_capture_proof(request)
+            if error:
+                return HttpResponse(str(error), status=400)
+            active_activity = (
+                AttendanceActivity.objects.filter(
+                    employee_id=employee,
+                    clock_out__isnull=True,
+                )
+                .order_by("attendance_date", "id")
+                .last()
+            )
+            if active_activity is None:
+                return HttpResponse(
+                    _("No active check-in was found. Refresh the page and try again."),
+                    status=409,
+                )
+        now = datetime_now.strftime("%H:%M")
         if request.__dict__.get("time"):
             now = request.time.strftime("%H:%M")
         minimum_hour, start_time_sec, end_time_sec = shift_schedule_today(
@@ -532,6 +940,24 @@ def clock_out(request):
         attendance = clock_out_attendance_and_activity(
             employee=employee, date_today=date_today, now=now, out_datetime=datetime_now
         )
+        if attendance and capture_proof and active_activity:
+            active_activity.check_out_photo = capture_proof["photo"]
+            active_activity.check_out_latitude = capture_proof["latitude"]
+            active_activity.check_out_longitude = capture_proof["longitude"]
+            active_activity.check_out_accuracy = capture_proof["accuracy"]
+            active_activity.check_out_location_name = capture_proof[
+                "location_name"
+            ]
+            active_activity.save(
+                update_fields=[
+                    "check_out_photo",
+                    "check_out_latitude",
+                    "check_out_longitude",
+                    "check_out_accuracy",
+                    "check_out_location_name",
+                ]
+            )
+            _save_location_sample(active_activity, capture_proof, force=True)
         if attendance:
             early_out_instance = attendance.late_come_early_out.filter(type="early_out")
             is_night_shift = attendance.is_night_shift()
@@ -560,25 +986,27 @@ def clock_out(request):
                         shift=shift,
                     )
 
-        return HttpResponse(
-            """
-                <button class="oh-btn oh-btn--success-outline mr-2 employee-attendance-action"
-                hx-get="/attendance/clock-in"
-                hx-target='#attendance-activity-container'
-                hx-swap='innerHTML'
-                aria-label="{check_in}">
-                <ion-icon class="oh-navbar__clock-icon" name="time-outline" aria-hidden="true"></ion-icon>
-                <span class="hr-Check-In-out-text">{check_in}</span>
-                </button>
-                """.format(
-                check_in=_("Check-In"),
+        if not is_biometric_request and employee.attendance_source == "emply_portal":
+            button = _portal_attendance_button("check-in")
+        else:
+            button = format_html(
+                '<button class="oh-btn oh-btn--success-outline mr-2 employee-attendance-action" '
+                'hx-get="/attendance/clock-in" hx-target="#attendance-activity-container" '
+                'hx-swap="innerHTML" aria-label="{}">'
+                '<ion-icon class="oh-navbar__clock-icon" name="time-outline" '
+                'aria-hidden="true"></ion-icon><span class="hr-Check-In-out-text">{}</span>'
+                '</button>',
+                _("Check-In"),
+                _("Check-In"),
             )
+        return HttpResponse(
+            str(button)
             + """
-            <script>
-                run = 0;
-                document.title = document.title.replace(/ \\| [0-9]{2}:[0-9]{2}:[0-9]{2}$/, "");
-            </script>
-            """
+                <script>
+                    run = 0;
+                    document.title = document.title.replace(/ \\| [0-9]{2}:[0-9]{2}:[0-9]{2}$/, "");
+                </script>
+                """
         )
     else:
         messages.error(request, _("Check in/Check out feature is not enabled."))

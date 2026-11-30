@@ -106,6 +106,11 @@ urlpatterns = [
         name="attendance-activity-single-view",
     ),
     path(
+        "attendance-activity-photo/<int:obj_id>/<str:action>/",
+        views.attendance_activity_photo,
+        name="attendance-activity-photo",
+    ),
+    path(
         "attendance-activity-search",
         attendance.views.search.attendance_activity_search,
         name="attendance-activity-search",
@@ -148,6 +153,16 @@ urlpatterns = [
     ),
     path("clock-in", attendance.views.clock_in_out.clock_in, name="clock-in"),
     path("clock-out", attendance.views.clock_in_out.clock_out, name="clock-out"),
+    path(
+        "attendance-location-sample/<int:activity_id>",
+        attendance.views.clock_in_out.attendance_location_sample,
+        name="attendance-location-sample",
+    ),
+    path(
+        "attendance-location-name",
+        attendance.views.clock_in_out.attendance_location_name,
+        name="attendance-location-name",
+    ),
     path(
         "on-time-view/",
         views.on_time_view,

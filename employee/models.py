@@ -386,6 +386,16 @@ class Employee(models.Model):
 
         return max(0, (current_time - started_at).total_seconds())
 
+    def get_open_attendance_activity(self):
+        """Return the employee's latest unclosed attendance activity, if any."""
+        if not apps.is_installed("attendance"):
+            return None
+        return (
+            self.employee_attendance_activities.filter(clock_out__isnull=True)
+            .order_by("-attendance_date", "-id")
+            .first()
+        )
+
     def get_today_attendance(self):
         """
         This method will returns employees todays attendance

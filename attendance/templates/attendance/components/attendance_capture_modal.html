@@ -1,0 +1,135 @@
+{% load i18n %}
+<style>
+    #attendance-capture-dialog {
+        width: min(460px, calc(100vw - 28px));
+        max-height: min(90vh, 760px);
+        padding: 0;
+        overflow: auto;
+        border: 1px solid #dce8f4;
+        border-radius: 18px;
+        color: #173767;
+        background: #fff;
+        box-shadow: 0 24px 70px rgba(16, 47, 105, .24);
+    }
+    #attendance-capture-dialog::backdrop { background: rgba(15, 35, 67, .56); backdrop-filter: blur(3px); }
+    .attendance-capture__header { display: flex; align-items: center; justify-content: space-between; padding: 17px 20px; border-bottom: 1px solid #e6edf7; }
+    .attendance-capture__header h2 { margin: 0; font-size: 17px; }
+    .attendance-capture__close { width: 32px; height: 32px; border: 1px solid #dce8f4; border-radius: 50%; color: #526b91; background: #f7f9fd; font-size: 20px; cursor: pointer; }
+    .attendance-capture__body { display: grid; gap: 12px; padding: 17px 20px 20px; }
+    .attendance-capture__notice { margin: 0; padding: 11px 12px; border: 1px solid #dbe8fb; border-radius: 10px; color: #526b91; background: #f4f8ff; font-size: 12px; line-height: 1.5; }
+    .attendance-capture__video-wrap { position: relative; display: grid; width: 100%; aspect-ratio: 4 / 3; overflow: hidden; place-items: center; border-radius: 12px; background: #101a2b; }
+    .attendance-capture__video-wrap::after { position: absolute; width: min(58%, 220px); aspect-ratio: 3 / 4; border: 2px solid rgba(255,255,255,.72); border-radius: 48%; box-shadow: 0 0 0 999px rgba(8,18,33,.12); content: ""; pointer-events: none; }
+    .attendance-capture__video-wrap.is-preview::after { display: none; }
+    .attendance-capture__video, .attendance-capture__preview { display: block; width: 100%; height: 100%; object-fit: cover; }
+    .attendance-capture__video { transform: scaleX(-1); }
+    .attendance-capture__video[hidden], .attendance-capture__preview[hidden] { display: none; }
+    .attendance-capture__guidance { margin: -4px 0 0; color: #607995; font-size: 11px; line-height: 1.4; }
+    .attendance-capture__location { display: flex; align-items: flex-start; gap: 11px; padding: 12px; border: 1px solid #cfe7dc; border-radius: 11px; color: #236844; background: #f2fbf6; }
+    .attendance-capture__location[hidden] { display: none; }
+    .attendance-capture__location-icon { display: grid; width: 30px; height: 30px; flex: 0 0 30px; place-items: center; border-radius: 50%; color: #fff; background: #28714e; font-size: 20px; }
+    .attendance-capture__location strong { display: block; font-size: 12px; }
+    .attendance-capture__location p { margin: 3px 0; font-size: 12px; }
+    .attendance-capture__location small { color: #607995; font-size: 10px; overflow-wrap: anywhere; }
+    .attendance-capture__attribution { display: block; margin-top: 5px; }
+    .attendance-capture__location-retry { margin-top: 6px; padding: 5px 9px; border: 1px solid #cfe7dc; border-radius: 7px; color: #236844; background: #fff; font-size: 11px; font-weight: 650; cursor: pointer; }
+    .attendance-capture__location.is-error { border-color: #f0c5cc; color: #a42b3d; background: #fff5f6; }
+    .attendance-capture__location.is-error .attendance-capture__location-icon { background: #b93649; }
+    .attendance-capture__location.is-warning { border-color: #f2d89a; color: #79550b; background: #fff9e9; }
+    .attendance-capture__location.is-warning .attendance-capture__location-icon { background: #a9730c; }
+    .attendance-capture__status { min-height: 18px; margin: 0; color: #607995; font-size: 12px; }
+    .attendance-capture__status.is-error { color: #b93649; }
+    .attendance-capture__consent { display: flex; align-items: flex-start; gap: 9px; color: #526b91; font-size: 11px; line-height: 1.45; }
+    .attendance-capture__consent input { margin-top: 2px; accent-color: #2854d9; }
+    .attendance-capture__actions { display: flex; gap: 9px; }
+    .attendance-capture__button { min-height: 40px; flex: 1; padding: 0 14px; border: 1px solid #dce8f4; border-radius: 9px; color: #315fe5; background: #f7f9fd; font-size: 12px; font-weight: 750; cursor: pointer; }
+    .attendance-capture__button--primary { border-color: #2854d9; color: #fff; background: linear-gradient(110deg, #2854d9, #3179f6); }
+    .attendance-capture__button:disabled { opacity: .48; cursor: not-allowed; }
+    .attendance-capture-status { display: none; margin: 5px 0 0; color: #28714e; font-size: 10px; }
+    .attendance-capture-status.is-visible { display: block; }
+    #attendance-location-tracking-status {
+        position: fixed; right: 14px; bottom: 14px; z-index: 900;
+        max-width: min(360px, calc(100vw - 28px)); padding: 9px 12px;
+        border: 1px solid #cfe7dc; border-radius: 10px; color: #236844;
+        background: #f2fbf6; box-shadow: 0 8px 24px rgba(16, 47, 105, .12);
+        font-size: 11px; line-height: 1.4;
+    }
+    #attendance-location-tracking-status.is-error { border-color: #f0c5cc; color: #a42b3d; background: #fff5f6; }
+</style>
+
+<dialog id="attendance-capture-dialog" aria-labelledby="attendance-capture-title">
+    <div class="attendance-capture__header">
+        <h2 id="attendance-capture-title">{% trans "Attendance photo" %}</h2>
+        <button class="attendance-capture__close" type="button" data-attendance-capture-close aria-label="{% trans 'Close' %}">&times;</button>
+    </div>
+    <form class="attendance-capture__body" data-attendance-capture-form method="post" enctype="multipart/form-data" novalidate
+        hx-post="" hx-trigger="attendance-capture-submit" hx-encoding="multipart/form-data"
+        hx-target="#attendance-activity-container" hx-swap="innerHTML"
+        data-location-lookup-url="{% url 'attendance-location-name' %}"
+        data-camera-unavailable="{% trans 'This browser cannot access a camera. Please use a supported browser on a secure connection.' %}"
+        data-camera-error="{% trans 'Camera permission is needed to take an attendance photo.' %}"
+        data-camera-request="{% trans 'Requesting camera access...' %}"
+        data-photo-ready="{% trans 'Photo captured. Getting your live location...' %}"
+        data-location-request="{% trans 'Waiting for your current location...' %}"
+        data-location-error="{% trans 'Location permission is needed. Enable location and allow the browser, then try again.' %}"
+        data-location-inaccurate="{% trans 'Location accuracy must be within 1000 meters. Turn on precise location or move to an open area.' %}"
+        data-location-improving="{% trans 'Checking if GPS accuracy can improve from ±{accuracy} m...' %}"
+        data-location-accuracy-wait="{% trans 'Please keep location turned on while we improve accuracy.' %}"
+        data-location-accuracy-weak="{% trans 'GPS accuracy is ±{accuracy} m, which is too broad. Turn on precise location or try outdoors.' %}"
+        data-location-name-unavailable="{% trans 'The place name is unavailable right now; GPS coordinates and accuracy will still be saved.' %}"
+        data-location-name-error="{% trans 'Could not find a mapped place name here. Try again or move to a nearby open location.' %}"
+        data-location-lookup-error="{% trans 'The local address lookup is unavailable. Please try again in a moment.' %}"
+        data-tracking-active="{% trans 'Location recording is active while this page is open.' %}"
+        data-tracking-paused="{% trans 'Location recording is paused while this page is not visible.' %}"
+        data-tracking-error="{% trans 'Location recording stopped. Reopen this page and allow location to resume.' %}"
+        data-tracking-unavailable="{% trans 'Location recording is unavailable for this attendance session.' %}"
+        data-checkin-title="{% trans 'Check-in photo' %}"
+        data-checkout-title="{% trans 'Check-out photo' %}"
+        data-checkin-button="{% trans 'Confirm check-in' %}"
+        data-checkout-button="{% trans 'Confirm check-out' %}"
+        data-photo-required="{% trans 'Take a photo before continuing.' %}"
+        data-consent-required="{% trans 'Please confirm the attendance photo and location notice.' %}"
+        data-save-error="{% trans 'Attendance could not be saved. Please try again.' %}"
+        data-location-found="{% trans 'Live location and mapped place found.' %}"
+        data-location-waiting="{% trans 'Getting your current location...' %}"
+        data-location-lookup-waiting="{% trans 'Finding the mapped place name from your GPS location...' %}"
+        data-htmx-unavailable="{% trans 'The attendance form could not be submitted. Refresh the page and try again.' %}">
+        {% csrf_token %}
+        <input type="file" name="attendance_photo" data-attendance-photo-file hidden>
+        <input type="hidden" name="latitude" data-attendance-latitude>
+        <input type="hidden" name="longitude" data-attendance-longitude>
+        <input type="hidden" name="accuracy" data-attendance-accuracy>
+        <input type="hidden" name="location_name" data-attendance-location-name>
+        <input type="hidden" name="location_proof" data-attendance-location-proof>
+        <p class="attendance-capture__notice" data-attendance-capture-notice>
+            {% trans "A photo and your current location are required to record this attendance action. While you are checked in, location samples may be saved while this page remains open. You can stop this by checking out or closing the page." %}
+        </p>
+        <div class="attendance-capture__video-wrap">
+            <video class="attendance-capture__video" data-attendance-camera autoplay playsinline></video>
+            <img class="attendance-capture__preview" data-attendance-preview alt="{% trans 'Captured attendance photo' %}" hidden>
+            <canvas data-attendance-canvas hidden></canvas>
+        </div>
+        <p class="attendance-capture__guidance">{% trans "For a clear photo, face the light, keep your face inside the guide, and hold the camera at eye level." %}</p>
+        <section class="attendance-capture__location" data-attendance-location hidden aria-live="polite">
+            <span class="attendance-capture__location-icon" aria-hidden="true">⌖</span>
+            <div>
+                <strong>{% trans "Your live location" %}</strong>
+                <p data-attendance-location-status>{% trans "Getting your current location..." %}</p>
+                <small data-attendance-location-coordinates></small>
+                <button class="attendance-capture__location-retry" type="button" data-attendance-location-retry hidden>{% trans "Try location again" %}</button>
+                <small class="attendance-capture__attribution">
+                    © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>
+                </small>
+            </div>
+        </section>
+        <p class="attendance-capture__status" data-attendance-capture-status role="status" aria-live="polite"></p>
+        <label class="attendance-capture__consent">
+            <input type="checkbox" data-attendance-capture-consent required>
+            <span>{% trans "I understand that this photo and location will be saved with my attendance, and location may be recorded while this page is open during my shift." %}</span>
+        </label>
+        <div class="attendance-capture__actions">
+            <button class="attendance-capture__button" type="button" data-attendance-take-photo disabled>{% trans "Take photo" %}</button>
+            <button class="attendance-capture__button attendance-capture__button--primary" type="submit" data-attendance-capture-submit disabled>{% trans "Confirm check-in" %}</button>
+        </div>
+    </form>
+</dialog>
+<p id="attendance-location-tracking-status" role="status" aria-live="polite" hidden></p>

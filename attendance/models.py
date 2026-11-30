@@ -73,9 +73,57 @@ class AttendanceActivity(HorillaModel):
     clock_out_date = models.DateField(null=True, verbose_name=_("Out Date"))
     out_datetime = models.DateTimeField(null=True)
     clock_out = models.TimeField(null=True, verbose_name=_("Check Out"))
+    check_in_photo = models.ImageField(
+        upload_to=upload_path, null=True, blank=True, verbose_name=_("Check-in photo")
+    )
+    check_in_latitude = models.DecimalField(
+        max_digits=9, decimal_places=6, null=True, blank=True
+    )
+    check_in_longitude = models.DecimalField(
+        max_digits=9, decimal_places=6, null=True, blank=True
+    )
+    check_in_accuracy = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True
+    )
+    check_in_location_name = models.CharField(
+        max_length=500, blank=True, verbose_name=_("Check-in location")
+    )
+    check_out_photo = models.ImageField(
+        upload_to=upload_path, null=True, blank=True, verbose_name=_("Check-out photo")
+    )
+    check_out_latitude = models.DecimalField(
+        max_digits=9, decimal_places=6, null=True, blank=True
+    )
+    check_out_longitude = models.DecimalField(
+        max_digits=9, decimal_places=6, null=True, blank=True
+    )
+    check_out_accuracy = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True
+    )
+    check_out_location_name = models.CharField(
+        max_length=500, blank=True, verbose_name=_("Check-out location")
+    )
     objects = HorillaCompanyManager(
         related_company_field="employee_id__employee_work_info__company_id"
     )
+
+    @property
+    def local_clock_in(self):
+        if self.in_datetime is None:
+            return self.clock_in
+        in_datetime = self.in_datetime
+        if timezone.is_naive(in_datetime):
+            in_datetime = timezone.make_aware(in_datetime)
+        return timezone.localtime(in_datetime).time()
+
+    @property
+    def local_clock_out(self):
+        if self.out_datetime is None:
+            return self.clock_out
+        out_datetime = self.out_datetime
+        if timezone.is_naive(out_datetime):
+            out_datetime = timezone.make_aware(out_datetime)
+        return timezone.localtime(out_datetime).time()
 
     class Meta:
         """
@@ -102,6 +150,38 @@ class AttendanceActivity(HorillaModel):
 
     def __str__(self):
         return f"{self.employee_id} - {self.attendance_date} - {self.clock_in} - {self.clock_out}"
+
+
+class AttendanceLocationSample(HorillaModel):
+    """A browser-reported route point for an employee's open attendance activity."""
+
+    attendance_activity = models.ForeignKey(
+        AttendanceActivity,
+        on_delete=models.CASCADE,
+        related_name="location_samples",
+        verbose_name=_("Attendance activity"),
+    )
+    latitude = models.DecimalField(max_digits=9, decimal_places=6)
+    longitude = models.DecimalField(max_digits=9, decimal_places=6)
+    accuracy = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    recorded_at = models.DateTimeField(default=timezone.now)
+    objects = HorillaCompanyManager(
+        related_company_field=(
+            "attendance_activity__employee_id__employee_work_info__company_id"
+        )
+    )
+
+    class Meta:
+        ordering = ["recorded_at", "id"]
+        indexes = [
+            models.Index(
+                fields=["attendance_activity", "recorded_at"],
+                name="att_loc_activity_recorded_idx",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.attendance_activity_id} - {self.recorded_at}"
 
 
 class BatchAttendance(HorillaModel):

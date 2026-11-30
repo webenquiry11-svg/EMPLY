@@ -3128,6 +3128,7 @@
 
     {% if "attendance"|app_installed %}
         <script src="{% static 'attendance/actions.js' %}"></script>
+        <script src="{% static 'attendance/capture.js' %}?v=attendance-location-2" defer></script>
     {% endif %}
     <script type="module" src="{% static 'images/ionicons/ui_icons/ionicons/ionicons.esm.js' %}"></script>
     <script src="{% static '/build/js/sweetAlert.js' %}"></script>
@@ -10150,6 +10151,9 @@
         }
     }
 </style>
+{% if request.user.employee_get and not request.user.is_staff and not request.user.is_superuser and request.user.employee_get.attendance_source == "emply_portal" %}
+    {% include "attendance/components/attendance_capture_modal.html" %}
+{% endif %}
 </body>
 
 </html>
